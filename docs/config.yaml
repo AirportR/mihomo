@@ -1836,6 +1836,19 @@ proxies: # socks5
     # idle-session-timeout: 30 # seconds
     # min-idle-session: 2
 
+  # XWAN
+  - name: xwan
+    type: xwan
+    server: xwan.example.com
+    port: 443
+    password: "REPLACE-WITH-YOUR-XWAN-PASSWORD"
+    sni: xwan.example.com
+    skip-cert-verify: false
+    # up: "30 Mbps"
+    # down: "200 Mbps"
+    # ports: "443,8443-8445"
+    # hop-interval: "15-30"
+
   # trusttunnel
   - name: trusttunnel
     type: trusttunnel

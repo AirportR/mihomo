@@ -60,6 +60,7 @@ const (
 	X365
 	Miu
 	Ninja
+	Xwan
 )
 
 const (
@@ -258,6 +259,8 @@ func (at AdapterType) String() string {
 		return "Miu"
 	case Ninja:
 		return "Ninja"
+	case Xwan:
+		return "Xwan"
 	case Relay:
 		return "Relay"
 	case Selector:

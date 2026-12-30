@@ -97,6 +97,13 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 			break
 		}
 		proxy, err = outbound.NewHysteria2(*hyOption)
+	case "xwan":
+		xwanOption := &outbound.XwanOption{BasicOption: basicOption}
+		err = decoder.Decode(mapping, xwanOption)
+		if err != nil {
+			break
+		}
+		proxy, err = outbound.NewXwan(*xwanOption)
 	case "wireguard":
 		wgOption := &outbound.WireGuardOption{BasicOption: basicOption}
 		err = decoder.Decode(mapping, wgOption)

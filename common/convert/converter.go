@@ -70,7 +70,7 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 
 			proxies = append(proxies, hysteria)
 
-		case "hysteria2", "hy2", "hysteria2+realm", "hy2+realm":
+		case "hysteria2", "hy2", "hysteria2+realm", "hy2+realm", "xwan":
 			realmMode := strings.HasSuffix(scheme, "+realm")
 			hopLine, ports := splitHysteria2Ports(line)
 			urlHysteria2, err := url.Parse(hopLine)
@@ -84,6 +84,9 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 
 			hysteria2["name"] = name
 			hysteria2["type"] = "hysteria2"
+			if scheme == "xwan" {
+				hysteria2["type"] = scheme
+			}
 			hysteria2["server"] = urlHysteria2.Hostname()
 			if port := urlHysteria2.Port(); port != "" {
 				hysteria2["port"] = port
