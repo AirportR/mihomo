@@ -77,9 +77,7 @@ type lane struct {
 	rawBufOff   int
 	rawBufEnd   int
 	rawSockLeft int64
-	// Pooled 128 KiB read-ahead cache used during Ghost RAW when not kernel-splicing on Linux:
-	// eliminates bytes.Buffer growSlice allocations and double-copies into crypto/tls's rawInput.
-	rawCachePtr *[]byte
+	rawCache    rawWindow
 	rawCacheOff int
 	rawCacheEnd int
 }
@@ -161,12 +159,8 @@ func (l *lane) useRawCache() bool {
 }
 
 func (l *lane) releaseRawCache() {
-	if l.rawCachePtr != nil {
-		rawPool.Put(l.rawCachePtr)
-		l.rawCachePtr = nil
-		l.rawCacheOff = 0
-		l.rawCacheEnd = 0
-	}
+	l.rawCache.release()
+	l.rawCacheOff, l.rawCacheEnd = 0, 0
 }
 
 func (l *lane) fill(p []byte, got *int) error {
@@ -187,15 +181,11 @@ func (l *lane) fillRaw(p []byte, got *int) error {
 		if l.rin != nil && l.rin.Len() > 0 {
 			n, _ = l.rin.Read(p[*got:])
 		} else if l.rawCacheOff < l.rawCacheEnd {
-			buf := *l.rawCachePtr
+			buf := *l.rawCache.ptr
 			n = copy(p[*got:], buf[l.rawCacheOff:l.rawCacheEnd])
 			l.rawCacheOff += n
 		} else if l.useRawCache() {
-			if l.rawCachePtr == nil {
-				l.rawCachePtr = rawPool.Get().(*[]byte)
-			}
-			buf := *l.rawCachePtr
-			rn, rerr := l.sock.Read(buf)
+			buf, rn, rerr := l.rawCache.read(l.sock, 0)
 			if rn > 0 {
 				n = copy(p[*got:], buf[:rn])
 				l.rawCacheOff = n
@@ -227,7 +217,7 @@ func (l *lane) exitGhostReadRestore(hdr, body []byte) {
 		_, _ = l.rin.Write(rest)
 	}
 	if l.rawCacheOff < l.rawCacheEnd {
-		buf := *l.rawCachePtr
+		buf := *l.rawCache.ptr
 		_, _ = l.rin.Write(buf[l.rawCacheOff:l.rawCacheEnd])
 	}
 	l.releaseRawCache()
@@ -237,10 +227,10 @@ func (l *lane) exitGhostReadRestore(hdr, body []byte) {
 // syscalls) and extends rawSockLeft across consecutive large (> maxGhostOuterRecord) valid inner TLS
 // 1.3 0x17 records so readPayload delivers multi-record batches in one pass.
 func (l *lane) coalesceLargeGhostRecords() {
-	if l.rawCachePtr == nil || l.rin.Len() > 0 {
+	if l.rawCache.ptr == nil || l.rin.Len() > 0 {
 		return
 	}
-	buf := *l.rawCachePtr
+	buf := *l.rawCache.ptr
 	pos := l.rawCacheOff + int(l.rawSockLeft)
 	for pos+5 <= l.rawCacheEnd {
 		if buf[pos] != 0x17 || buf[pos+1] != 0x03 || buf[pos+2] != 0x03 {
@@ -413,7 +403,7 @@ func (l *lane) readPayload(p []byte) (n int, err error) {
 			p = p[k:]
 		}
 		if len(p) > 0 && l.rawCacheOff < l.rawCacheEnd {
-			buf := *l.rawCachePtr
+			buf := *l.rawCache.ptr
 			k := copy(p, buf[l.rawCacheOff:l.rawCacheEnd])
 			l.rawCacheOff += k
 			l.rawSockLeft -= int64(k)
@@ -422,11 +412,7 @@ func (l *lane) readPayload(p []byte) (n int, err error) {
 		}
 		if len(p) > 0 && n == 0 {
 			if l.useRawCache() && len(p) < rawReadSize {
-				if l.rawCachePtr == nil {
-					l.rawCachePtr = rawPool.Get().(*[]byte)
-				}
-				buf := *l.rawCachePtr
-				rn, rerr := l.sock.Read(buf)
+				buf, rn, rerr := l.rawCache.read(l.sock, 0)
 				if rn > 0 {
 					k := copy(p, buf[:rn])
 					l.rawCacheOff = k

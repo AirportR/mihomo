@@ -23,12 +23,50 @@ const (
 	fallbackDrainTimeout    = 30 * time.Second
 	fallbackMaxIdleTimeout  = 60 * time.Second
 
-	pskMinLen   = 16
-	upQueue     = 16
-	rawReadSize = 128 << 10
+	pskMinLen       = 16
+	upQueue         = 16
+	initialReadSize = 32 << 10
+	rawReadSize     = 128 << 10
 )
 
 var rawPool = sync.Pool{New: func() any { b := make([]byte, rawReadSize); return &b }}
+var initialPool = sync.Pool{New: func() any { b := make([]byte, initialReadSize); return &b }}
+
+// Grow only after sustained traffic, preserving any partial TLS record.
+type rawWindow struct {
+	ptr   *[]byte
+	total int
+}
+
+func (w *rawWindow) read(c net.Conn, held int) ([]byte, int, error) {
+	if w.ptr == nil {
+		w.ptr = initialPool.Get().(*[]byte)
+	} else if w.total >= rawReadSize && len(*w.ptr) < rawReadSize {
+		big := rawPool.Get().(*[]byte)
+		copy(*big, (*w.ptr)[:held])
+		initialPool.Put(w.ptr)
+		w.ptr = big
+	}
+	buf := *w.ptr
+	n, err := c.Read(buf[held:])
+	if w.total < rawReadSize {
+		w.total += n
+	}
+	return buf, n, err
+}
+
+func (w *rawWindow) release() {
+	if w.ptr == nil {
+		return
+	}
+	if len(*w.ptr) == rawReadSize {
+		rawPool.Put(w.ptr)
+	} else {
+		initialPool.Put(w.ptr)
+	}
+	*w = rawWindow{}
+}
+
 var peekPool = sync.Pool{New: func() any { b := make([]byte, maxSeg); return &b }}
 
 // ErrAuth is returned by Server.Serve when a connection fails channel-bound authentication.
@@ -664,9 +702,13 @@ func (st *tcpStream) release() {
 func (st *tcpStream) pumpDown(target net.Conn) error {
 	l := st.l
 	scan := recScan{st: &st.state, dead: !l.canSendRaw, follow: true}
-	buf, fb := getBuf(), getBuf()
-	defer putBuf(buf)
-	defer putBuf(fb)
+	buf, fb := initialPool.Get().(*[]byte), initialPool.Get().(*[]byte)
+	defer func() {
+		if buf != nil {
+			initialPool.Put(buf)
+		}
+		initialPool.Put(fb)
+	}()
 	for {
 		n, err := target.Read((*buf)[:maxBatch])
 		if n > 0 {
@@ -691,6 +733,8 @@ func (st *tcpStream) pumpDown(target net.Conn) error {
 				return nil
 			}
 			if canGhost {
+				initialPool.Put(buf)
+				buf = nil
 				return st.pumpRaw(target, &scan, fb)
 			}
 		}
@@ -707,9 +751,8 @@ func (st *tcpStream) pumpRaw(target net.Conn, scan *recScan, fb *[]byte) error {
 	if _, tcp := l.sock.(*net.TCPConn); segmentedCopy.Load() && ok && tcp {
 		return st.pumpSegments(src, scan, fb)
 	}
-	bp := rawPool.Get().(*[]byte)
-	defer rawPool.Put(bp)
-	big := *bp
+	var window rawWindow
+	defer window.release()
 	held := 0
 	var heldSince time.Time
 	armed := false
@@ -725,7 +768,7 @@ func (st *tcpStream) pumpRaw(target net.Conn, scan *recScan, fb *[]byte) error {
 		return l.writeDataEnterGhost(p)
 	}
 	for {
-		n, err := target.Read(big[held:])
+		big, n, err := window.read(target, held)
 		if n > 0 {
 			st.timer.update()
 			cont := held == 0 && !scan.atBoundary()
@@ -812,8 +855,8 @@ func (st *tcpStream) pumpRaw(target net.Conn, scan *recScan, fb *[]byte) error {
 
 func (st *tcpStream) pumpSegments(src *net.TCPConn, scan *recScan, fb *[]byte) error {
 	l := st.l
-	bp := rawPool.Get().(*[]byte)
-	defer rawPool.Put(bp)
+	bp := initialPool.Get().(*[]byte)
+	defer initialPool.Put(bp)
 	data := *bp
 	readData := func(n int, tryEnter bool) (ended bool, err error) {
 		k, err := src.Read(data[:minInt(n, len(data))])
