@@ -42,7 +42,9 @@ const (
 	MIERU
 	SUDOKU
 	TRUSTTUNNEL
+	NAIVE
 	SHADOWQUIC
+	TSUBASA
 	MIU
 	INNER
 )
@@ -123,8 +125,12 @@ func (t Type) String() string {
 		return "Sudoku"
 	case TRUSTTUNNEL:
 		return "TrustTunnel"
+	case NAIVE:
+		return "Naive"
 	case SHADOWQUIC:
 		return "ShadowQuic"
+	case TSUBASA:
+		return "Tsubasa"
 	case MIU:
 		return "Miu"
 	case INNER:
@@ -175,8 +181,12 @@ func ParseType(t string) (*Type, error) {
 		res = SUDOKU
 	case "TRUSTTUNNEL":
 		res = TRUSTTUNNEL
+	case "NAIVE":
+		res = NAIVE
 	case "SHADOWQUIC":
 		res = SHADOWQUIC
+	case "TSUBASA":
+		res = TSUBASA
 	case "MIU":
 		res = MIU
 	case "INNER":
