@@ -1,8 +1,3 @@
-//go:build linux || darwin || freebsd || netbsd || openbsd || dragonfly
-
-// This test requires connAlive to peek for pending bytes; on other platforms alive_other.go always
-// reports pending=false, so the assertion cannot hold. Runtime behavior is unchanged there.
-
 package miu
 
 import (
@@ -34,10 +29,15 @@ func TestTakeIdleUnusedLaneWithPendingBytes(t *testing.T) {
 		if _, err := srv.Write([]byte("post-handshake records")); err != nil {
 			t.Fatal(err)
 		}
-		if !eventually(func() bool { _, pending := connAlive(conn); return pending }) {
-			t.Fatal("the bytes never arrived")
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			if _, pending := connAlive(conn); pending {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("the bytes never arrived")
+			}
 		}
-		l := newLane(conn, false, false)
+		l := newLane(conn, false, RawOff)
 		l.unauthed.Store(!used)
 		l.preauthTTL = time.Minute
 		c := &Client{cfg: ClientConfig{LaneIdle: time.Minute}}

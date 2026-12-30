@@ -35,7 +35,8 @@ type innerUDPDatagram struct {
 
 type innerUDPPacketConn struct {
 	tunnel    C.Tunnel
-	proxy     string
+	source    C.Type
+	additions []inbound.Addition
 	localAddr net.Addr
 	readChan  chan innerUDPDatagram
 	done      chan struct{}
@@ -60,17 +61,23 @@ func HandleUdp(tunnel C.Tunnel, network, address, proxy string) (net.PacketConn,
 		return nil, nil, fmt.Errorf("invalid target address %s", address)
 	}
 
+	conn := NewPacketConn(tunnel, network, C.INNER, inbound.WithSpecialProxy(proxy))
+	return conn, innerUDPAddr{network: network, address: address}, nil
+}
+
+// NewPacketConn routes datagrams through the supplied tunnel.
+func NewPacketConn(tunnel C.Tunnel, network string, source C.Type, additions ...inbound.Addition) net.PacketConn {
 	id := innerUDPConnID.Add(1)
-	conn := &innerUDPPacketConn{
+	return &innerUDPPacketConn{
 		tunnel:        tunnel,
-		proxy:         proxy,
+		source:        source,
+		additions:     additions,
 		localAddr:     innerUDPAddr{network: network, address: fmt.Sprintf("inner-udp-%d", id)},
 		readChan:      make(chan innerUDPDatagram, innerUDPQueueSize),
 		done:          make(chan struct{}),
 		readDeadline:  deadline.MakePipeDeadline(),
 		writeDeadline: deadline.MakePipeDeadline(),
 	}
-	return conn, innerUDPAddr{network: network, address: address}, nil
 }
 
 func (c *innerUDPPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -105,10 +112,11 @@ func (c *innerUDPPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	data := pool.Get(len(p))
 	copy(data, p)
 	udpPacket := &innerUDPPacket{conn: c, data: data}
-	packet, metadata := inbound.NewPacket(target, udpPacket, C.INNER)
-	metadata.DNSMode = C.DNSNormal
-	metadata.Process = C.MihomoName
-	metadata.SpecialProxy = c.proxy
+	packet, metadata := inbound.NewPacket(target, udpPacket, c.source, c.additions...)
+	if c.source == C.INNER {
+		metadata.DNSMode = C.DNSNormal
+		metadata.Process = C.MihomoName
+	}
 	c.tunnel.HandleUDPPacket(packet, metadata)
 	return len(p), nil
 }

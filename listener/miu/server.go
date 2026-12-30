@@ -7,22 +7,21 @@ import (
 	"strings"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/ech"
 	C "github.com/metacubex/mihomo/constant"
 	LC "github.com/metacubex/mihomo/listener/config"
+	"github.com/metacubex/mihomo/listener/inner"
 	"github.com/metacubex/mihomo/listener/reality"
-	"github.com/metacubex/mihomo/listener/sing"
 	"github.com/metacubex/mihomo/ntp"
 	"github.com/metacubex/mihomo/transport/miu"
 
-	"github.com/metacubex/sing/common/auth"
-	M "github.com/metacubex/sing/common/metadata"
+	"github.com/metacubex/sing/common"
 	"github.com/metacubex/tls"
 )
 
 type Listener struct {
-	closed    bool
 	config    LC.MiuServer
 	listeners []net.Listener
 	server    *miu.Server
@@ -85,27 +84,39 @@ func New(config LC.MiuServer, lc C.InboundListenConfig, tunnel C.Tunnel, additio
 		if err != nil {
 			return nil, err
 		}
+	} else if tlsConfig.GetCertificate == nil {
+		return nil, errors.New("disallow using Miu without certificates/reality config")
 	}
 
-	// Using sing handler can automatically handle UoT
-	h, err := sing.NewListenerHandler(sing.ListenerConfig{
-		Tunnel:    tunnel,
-		Type:      C.MIU,
-		Additions: additions,
-	})
+	rawMode, err := miu.ParseRawMode(config.RawMode)
 	if err != nil {
 		return nil, err
 	}
-
+	users := make([]miu.User, 0, len(config.Users))
+	for name, psk := range config.Users {
+		users = append(users, miu.User{Name: name, PSK: psk})
+	}
+	sessionAdditions := func(ctx context.Context) []inbound.Addition {
+		session := miu.SessionFromContext(ctx)
+		return append(additions[:len(additions):len(additions)], inbound.WithInUser(session.User),
+			inbound.WithSrcAddr(session.Remote), inbound.WithInAddr(session.Local))
+	}
 	server, err := miu.NewServer(miu.ServerConfig{
-		Users:         config.Users,
-		PaddingScheme: config.PaddingScheme,
-		Fallback:      config.Fallback,
-		Handler: func(ctx context.Context, conn net.Conn, user string, destination M.Socksaddr) {
-			_ = h.NewConnection(auth.ContextWithUser(ctx, user), conn, M.Metadata{
-				Source:      M.SocksaddrFromNet(conn.RemoteAddr()),
-				Destination: destination,
-			})
+		Users:    users,
+		RawMode:  rawMode,
+		Fallback: config.Fallback,
+		Dial: func(ctx context.Context, _, address string) (net.Conn, error) {
+			metadata := &C.Metadata{NetWork: C.TCP, Type: C.MIU, RawSrcAddr: miu.SessionFromContext(ctx).Remote}
+			if err := metadata.SetRemoteAddress(address); err != nil {
+				return nil, err
+			}
+			inbound.ApplyAdditions(metadata, sessionAdditions(ctx)...)
+			client, target := N.Pipe()
+			go tunnel.HandleTCPConn(target, metadata)
+			return client, nil
+		},
+		ListenPacket: func(ctx context.Context) (net.PacketConn, error) {
+			return inner.NewPacketConn(tunnel, "udp", C.MIU, sessionAdditions(ctx)...), nil
 		},
 	})
 	if err != nil {
@@ -123,14 +134,13 @@ func New(config LC.MiuServer, lc C.InboundListenConfig, tunnel C.Tunnel, additio
 		//TCP
 		l, err := lc.Listen(context.Background(), "tcp", addr)
 		if err != nil {
+			_ = sl.Close()
 			return nil, err
 		}
 		if realityBuilder != nil {
 			l = realityBuilder.NewListener(l)
-		} else if tlsConfig.GetCertificate != nil {
-			l = tls.NewListener(l, tlsConfig)
 		} else {
-			return nil, errors.New("disallow using Miu without certificates/reality config")
+			l = tls.NewListener(l, tlsConfig)
 		}
 		sl.listeners = append(sl.listeners, l)
 
@@ -138,10 +148,19 @@ func New(config LC.MiuServer, lc C.InboundListenConfig, tunnel C.Tunnel, additio
 			for {
 				c, err := l.Accept()
 				if err != nil {
-					if sl.closed {
+					if errors.Is(err, net.ErrClosed) {
 						break
 					}
 					continue
+				}
+				if realityBuilder != nil {
+					// Miu needs the original TLS connection for channel binding.
+					conn, ok := common.Cast[*reality.Conn](c)
+					if !ok {
+						_ = c.Close()
+						continue
+					}
+					c = conn
 				}
 				go sl.server.Serve(context.Background(), c)
 			}
@@ -152,7 +171,6 @@ func New(config LC.MiuServer, lc C.InboundListenConfig, tunnel C.Tunnel, additio
 }
 
 func (l *Listener) Close() error {
-	l.closed = true
 	var retErr error
 	for _, lis := range l.listeners {
 		err := lis.Close()

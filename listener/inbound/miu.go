@@ -18,7 +18,7 @@ type MiuOption struct {
 	ClientAuthCert string            `inbound:"client-auth-cert,omitempty"`
 	EchKey         string            `inbound:"ech-key,omitempty"`
 	RealityConfig  RealityConfig     `inbound:"reality-config,omitempty"`
-	PaddingScheme  string            `inbound:"padding-scheme,omitempty"`
+	RawMode        string            `inbound:"raw-mode,omitempty"`
 	Fallback       string            `inbound:"fallback,omitempty"`
 	ALPN           []string          `inbound:"alpn,omitempty"`
 }
@@ -52,7 +52,7 @@ func NewMiu(options *MiuOption) (*Miu, error) {
 			ClientAuthCert: options.ClientAuthCert,
 			EchKey:         options.EchKey,
 			RealityConfig:  options.RealityConfig.Build(),
-			PaddingScheme:  options.PaddingScheme,
+			RawMode:        options.RawMode,
 			Fallback:       options.Fallback,
 			ALPN:           options.ALPN,
 		},

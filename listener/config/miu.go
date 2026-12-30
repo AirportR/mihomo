@@ -16,7 +16,7 @@ type MiuServer struct {
 	ClientAuthCert string            `yaml:"client-auth-cert" json:"client-auth-cert,omitempty"`
 	EchKey         string            `yaml:"ech-key" json:"ech-key,omitempty"`
 	RealityConfig  reality.Config    `yaml:"reality-config" json:"reality-config,omitempty"`
-	PaddingScheme  string            `yaml:"padding-scheme" json:"padding-scheme,omitempty"`
+	RawMode        string            `yaml:"raw-mode" json:"raw-mode,omitempty"`
 	// Fallback (certificate mode) is host:port of a web server that gets every connection that is not
 	// a client, so that it is answered as that web server answers it.
 	Fallback string `yaml:"fallback" json:"fallback,omitempty"`
