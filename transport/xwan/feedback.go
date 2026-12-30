@@ -18,7 +18,7 @@ import (
 // Large packets (>=1200B, e.g. QUIC Initial / PMTUD) and sends after >40ms silence
 // (handshakes, blackout probes, 0-RTT resume) bypass spacing with zero delay.
 func FeedbackConn(conn net.PacketConn, budgetBPS int64) net.PacketConn {
-	f := &feedbackConn{PacketConn: conn, meter: feedbackMeter{limit: budgetBPS}, room: make(chan struct{}, 1)}
+	f := &feedbackConn{PacketConn: conn, meter: feedbackMeter{limit: budgetBPS}, room: make(chan struct{}, 1), wake: make(chan struct{}, 1)}
 	f.queued.Store(notQueued)
 	return f
 }
@@ -27,6 +27,9 @@ type feedbackConn struct {
 	net.PacketConn
 	mu    sync.Mutex
 	meter feedbackMeter
+	wake  chan struct{}
+	until time.Time
+	burst int
 
 	queued  atomic.Int64  // packets handed to quic-go whose datagram the receiver has not taken yet
 	waiting atomic.Bool   // it has taken all there were
@@ -50,6 +53,39 @@ type feedbackAddr struct {
 }
 
 func (f *feedbackConn) LocalAddr() net.Addr { return feedbackAddr{f.PacketConn.LocalAddr(), f} }
+
+// Give interactive writes a bounded turn ahead of paced acknowledgements.
+func (f *feedbackConn) interactive() {
+	if f == nil || f.meter.limit > 0 {
+		return
+	}
+	f.mu.Lock()
+	now := time.Now()
+	if f.meter.target != 0 && !now.Before(f.until) {
+		// Allow for the eight queued QUIC packets plus the request and a follow-up.
+		f.until, f.burst = now.Add(time.Millisecond), 10
+		signal(f.wake)
+	}
+	f.mu.Unlock()
+}
+
+func (f *feedbackConn) delay(now time.Time, n int) time.Duration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.burst > 0 {
+		select {
+		case <-f.wake:
+		default:
+		}
+		if now.Before(f.until) {
+			f.burst--
+			f.meter.next = time.Time{}
+			return 0
+		}
+		f.burst = 0
+	}
+	return f.meter.wait(now, n)
+}
 
 // hold waits for the receiver to catch up. After 50 ms without room one packet goes
 // through all the same: a stalled reader must not cost the connection.
@@ -141,11 +177,13 @@ func (f *feedbackConn) ReadFrom(b []byte) (int, net.Addr, error) {
 }
 
 func (f *feedbackConn) WriteTo(b []byte, a net.Addr) (int, error) {
-	f.mu.Lock()
-	wait := f.meter.wait(time.Now(), len(b))
-	f.mu.Unlock()
-	if wait > 0 {
-		time.Sleep(wait)
+	if wait := f.delay(time.Now(), len(b)); wait > 0 {
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-f.wake:
+			timer.Stop()
+		}
 	}
 	n, err := f.PacketConn.WriteTo(b, a)
 	if err == nil {

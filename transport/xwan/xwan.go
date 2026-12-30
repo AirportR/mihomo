@@ -476,10 +476,11 @@ type ClientConfig struct {
 
 // Client is one connection to a server.
 type Client struct {
-	conn    *quic.Conn
-	box     *inbox
-	udp     *udpMux
-	credits *quic.Stream
+	conn     *quic.Conn
+	feedback *feedbackConn
+	box      *inbox
+	udp      *udpMux
+	credits  *quic.Stream
 }
 
 // NewClient authenticates on the connection dial makes. dial has to wrap its socket with
@@ -546,7 +547,15 @@ func newClient(ctx context.Context, cfg ClientConfig, tlsConfig *tls.Config, qui
 	}
 	accept, _ := strconv.ParseInt(resp.Header.Get(headerRate), 10, 64)
 	conn.SetCongestionControl(&uplink{CongestionControlEx: cfg.Congestion(conn, max(0, accept))})
-	c.udp = &udpMux{sessions: make(map[uint32]*PacketConn), send: conn.SendDatagram}
+	if a, ok := conn.LocalAddr().(feedbackAddr); ok {
+		c.feedback = a.conn
+	}
+	c.udp = &udpMux{sessions: make(map[uint32]*PacketConn), send: func(p []byte) error {
+		if len(p) < 1200 {
+			c.feedback.interactive()
+		}
+		return conn.SendDatagram(p)
+	}}
 	go c.sendCredits()
 	go c.receive()
 	return c, nil
@@ -582,9 +591,9 @@ func (c *Client) receive() {
 	// Datagrams are taken off the connection as they come in. quic-go keeps 128 and drops the
 	// rest, which at 200 Mbps is 7 ms: decoding must not hold it up, and a packet that waits
 	// here must not look as if it had waited on the path.
-	sock := new(feedbackConn)
-	if a, ok := c.conn.LocalAddr().(feedbackAddr); ok {
-		sock = a.conn
+	sock := c.feedback
+	if sock == nil {
+		sock = new(feedbackConn)
 	}
 	sock.queued.Store(0)
 	defer sock.queued.Store(notQueued)
@@ -632,11 +641,12 @@ func (c *Client) Dial(ctx context.Context, addr string) (*ClientConn, error) {
 		return nil, err
 	}
 	id := uint64(str.StreamID()) / 4
-	cc := &ClientConn{conn: c.conn, str: str, in: c.box.open(id)}
+	cc := &ClientConn{conn: c.conn, str: str, in: c.box.open(id), feedback: c.feedback}
 	b := appendVarint(nil, frameConnect)
 	for _, s := range [...]string{addr, padding()} {
 		b = append(appendVarint(b, uint64(len(s))), s...)
 	}
+	c.feedback.interactive()
 	if _, err := str.Write(b); err != nil {
 		cc.Close()
 		return nil, err
@@ -664,10 +674,11 @@ func (c *Client) ListenPacket() (*PacketConn, error) { return c.udp.dial() }
 
 // ClientConn is a connection through the server.
 type ClientConn struct {
-	conn    *quic.Conn
-	str     *quic.Stream
-	in      *inStream
-	writing sync.Mutex
+	conn     *quic.Conn
+	feedback *feedbackConn
+	str      *quic.Stream
+	in       *inStream
+	writing  sync.Mutex
 }
 
 // Answer waits until the server has connected, and returns its error if it could not.
@@ -707,6 +718,9 @@ func (c *ClientConn) Read(p []byte) (int, error) {
 func (c *ClientConn) Write(p []byte) (int, error) {
 	c.writing.Lock()
 	defer c.writing.Unlock()
+	if len(p) > 0 && len(p) < 1200 {
+		c.feedback.interactive()
+	}
 	return c.str.Write(p)
 }
 

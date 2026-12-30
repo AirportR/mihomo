@@ -56,6 +56,7 @@ type PacketConn struct {
 	packet    uint16
 	have      int
 	writing   sync.Mutex
+	scratch   []byte
 	nextWrite uint16
 	local     net.Addr
 }
@@ -120,7 +121,15 @@ func (m *udpMux) take(b []byte) {
 		if c.have++; c.have < parts {
 			return
 		}
-		data = nil
+		total := 0
+		for _, p := range c.parts {
+			total += len(p)
+		}
+		if total > maxUDPPayload {
+			c.parts = nil
+			return
+		}
+		data = make([]byte, 0, total)
 		for _, p := range c.parts {
 			data = append(data, p...)
 		}
@@ -187,13 +196,19 @@ func (c *PacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 	defer c.writing.Unlock()
 	c.nextWrite++
 	to := addr.String()
-	head := make([]byte, udpHeader, udpHeader+2+len(to)+len(b))
+	if c.scratch == nil {
+		c.scratch = make([]byte, 2048)
+	}
+	head := c.scratch[:udpHeader]
 	head[0] = kindUDP
 	be.PutUint32(head[1:], c.id)
 	be.PutUint16(head[5:], c.nextWrite)
-	head[8] = 1
+	head[7], head[8] = 0, 1
 	head = append(appendVarint(head, uint64(len(to))), to...)
 	err := c.mux.send(append(head, b...))
+	if err == nil {
+		return len(b), nil
+	}
 	var large *quic.DatagramTooLargeError
 	if !errors.As(err, &large) {
 		return len(b), err
@@ -209,7 +224,7 @@ func (c *PacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 	head[8] = byte(parts)
 	for i := range parts {
 		head[7] = byte(i)
-		if err := c.mux.send(append(head[:len(head):len(head)], b[i*room:min(len(b), (i+1)*room)]...)); err != nil {
+		if err := c.mux.send(append(head, b[i*room:min(len(b), (i+1)*room)]...)); err != nil {
 			return 0, err
 		}
 	}
