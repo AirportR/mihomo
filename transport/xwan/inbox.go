@@ -46,7 +46,7 @@ type inStream struct {
 }
 
 func (x *inbox) open(id uint64) *inStream {
-	s := &inStream{box: x, id: id, limit: x.first, ahead: make(map[uint64][]byte), more: make(chan struct{}, 1)}
+	s := &inStream{box: x, id: id, limit: x.first, more: make(chan struct{}, 1)}
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	s.err = x.err
@@ -96,12 +96,19 @@ func (s *inStream) take(r record) error {
 		r.data = bytes.Clone(r.data) // rather than keep the whole symbol for it
 	}
 	if r.offset != s.next {
+		if s.ahead == nil {
+			s.ahead = make(map[uint64][]byte)
+		}
 		s.ahead[r.offset] = r.data
 	} else if d := r.data; len(d) > 0 {
-		for ; d != nil; d = s.ahead[s.next] {
-			delete(s.ahead, s.next)
+		for len(d) > 0 {
 			s.ready = append(s.ready, d)
 			s.next += uint64(len(d))
+			if len(s.ahead) == 0 {
+				break
+			}
+			d = s.ahead[s.next]
+			delete(s.ahead, s.next)
 		}
 	}
 	if len(s.ready) > 0 || s.ended && s.next == s.end {
@@ -136,7 +143,12 @@ func (s *inStream) Read(p []byte) (n int, err error) {
 			k := copy(p[n:], s.ready[0])
 			n += k
 			if s.ready[0] = s.ready[0][k:]; len(s.ready[0]) == 0 {
-				s.ready = s.ready[1:]
+				s.ready[0] = nil
+				if len(s.ready) == 1 {
+					s.ready = s.ready[:0]
+				} else {
+					s.ready = s.ready[1:]
+				}
 			}
 		}
 		if n > 0 {

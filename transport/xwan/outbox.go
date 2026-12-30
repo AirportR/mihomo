@@ -20,10 +20,10 @@ const (
 type outbox struct {
 	mu          sync.Mutex
 	streams     map[uint64]*outStream
-	ready       []*outStream // that have something to send and may
-	stuck       bool         // but for the connection's credit
-	sent, limit uint64       // bytes of data of all streams, and how many the receiver allows
-	first       uint64       // how many it allows a stream before it has said so
+	head, tail  *outStream
+	stuck       bool   // but for the connection's credit
+	sent, limit uint64 // bytes of data of all streams, and how many the receiver allows
+	first       uint64 // how many it allows a stream before it has said so
 	wake        chan struct{}
 	other       atomic.Int64 // bytes that went out besides the engine and have not been paced yet
 	err         error
@@ -34,21 +34,22 @@ func newOutbox(limit, first uint64) *outbox {
 }
 
 type outStream struct {
-	box     *outbox
-	id      uint64
-	chunks  [][]byte
-	size    int
-	off     uint64
-	limit   uint64
-	ended   bool
-	aborted bool
-	code    uint64
-	queued  bool // it is in box.ready
-	err     error
-	done    func() // called once nothing more will be sent
-	room    chan struct{}
-	writing sync.Mutex
-	dead    deadline
+	box                   *outbox
+	id                    uint64
+	firstChunk, lastChunk *outChunk
+	nextReady             *outStream
+	size                  int
+	off                   uint64
+	limit                 uint64
+	ended                 bool
+	aborted               bool
+	code                  uint64
+	queued                bool
+	err                   error
+	done                  func() // called once nothing more will be sent
+	room                  chan struct{}
+	writing               sync.Mutex
+	dead                  deadline
 }
 
 func (o *outbox) open(id uint64, done func()) *outStream {
@@ -75,11 +76,19 @@ func (s *outStream) may() bool {
 
 func (s *outStream) push() {
 	if !s.queued && s.may() {
-		s.queued = true
-		s.box.ready = append(s.box.ready, s)
+		s.box.enqueue(s)
 		s.box.stuck = false
 		signal(s.box.wake)
 	}
+}
+
+func (o *outbox) enqueue(s *outStream) {
+	if o.tail == nil {
+		o.head = s
+	} else {
+		o.tail.nextReady = s
+	}
+	o.tail, s.queued = s, true
 }
 
 // finish forgets the stream.
@@ -87,7 +96,8 @@ func (s *outStream) finish(err error) {
 	if s.err != nil {
 		return
 	}
-	s.err, s.chunks, s.size = err, nil, 0
+	s.err = err
+	s.discard()
 	delete(s.box.streams, s.id)
 	signal(s.room)
 	go s.done()
@@ -123,13 +133,59 @@ func (s *outStream) Write(p []byte) (n int, err error) {
 	}
 }
 
+const smallChunkSize = 2048
+
+type outChunk struct {
+	data  []byte
+	start int
+	next  *outChunk
+}
+
+var smallChunks = sync.Pool{New: func() any { return &outChunk{data: make([]byte, 0, smallChunkSize)} }}
+var bulkChunks = sync.Pool{New: func() any { return &outChunk{data: make([]byte, 0, sendStep)} }}
+
 func (s *outStream) add(p []byte) {
 	s.size += len(p)
-	if k := len(s.chunks) - 1; k >= 0 && cap(s.chunks[k])-len(s.chunks[k]) >= len(p) {
-		s.chunks[k] = append(s.chunks[k], p...)
-		return
+	for len(p) > 0 {
+		c := s.lastChunk
+		if c == nil || len(c.data) == cap(c.data) {
+			pool := &bulkChunks
+			if len(p) <= smallChunkSize && c == nil {
+				pool = &smallChunks
+			}
+			c = pool.Get().(*outChunk)
+			if s.lastChunk == nil {
+				s.firstChunk = c
+			} else {
+				s.lastChunk.next = c
+			}
+			s.lastChunk = c
+		}
+		k := min(len(p), cap(c.data)-len(c.data))
+		c.data = append(c.data, p[:k]...)
+		p = p[k:]
 	}
-	s.chunks = append(s.chunks, append(make([]byte, 0, max(len(p), 2048)), p...))
+}
+
+func (s *outStream) popChunk() {
+	c := s.firstChunk
+	s.firstChunk = c.next
+	if s.firstChunk == nil {
+		s.lastChunk = nil
+	}
+	c.next, c.start, c.data = nil, 0, c.data[:0]
+	if cap(c.data) == smallChunkSize {
+		smallChunks.Put(c)
+	} else {
+		bulkChunks.Put(c)
+	}
+}
+
+func (s *outStream) discard() {
+	for s.firstChunk != nil {
+		s.popChunk()
+	}
+	s.size = 0
 }
 
 // end lets the stream end after what has been written.
@@ -149,7 +205,8 @@ func (s *outStream) abort(code uint64) {
 	s.box.mu.Lock()
 	defer s.box.mu.Unlock()
 	if s.err == nil && !s.ended {
-		s.ended, s.aborted, s.code, s.chunks, s.size = true, true, code, nil, 0
+		s.ended, s.aborted, s.code = true, true, code
+		s.discard()
 		signal(s.room)
 		s.push()
 	}
@@ -184,11 +241,13 @@ func (s *outStream) put(b []byte) []byte {
 	s.box.sent += n
 	s.size -= int(n)
 	for n > 0 {
-		c := s.chunks[0]
-		k := min(n, uint64(len(c)))
-		b, n = append(b, c[:k]...), n-k
-		if s.chunks[0] = c[k:]; k == uint64(len(c)) {
-			s.chunks = s.chunks[1:]
+		c := s.firstChunk
+		k := min(int(n), len(c.data)-c.start)
+		b = append(b, c.data[c.start:c.start+k]...)
+		c.start += k
+		n -= uint64(k)
+		if c.start == len(c.data) {
+			s.popChunk()
 		}
 	}
 	if s.size <= sendBuffer-sendStep {
@@ -203,21 +262,28 @@ func (s *outStream) put(b []byte) []byte {
 func (o *outbox) waiting() bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return len(o.ready) > 0 && !o.stuck
+	return o.head != nil && !o.stuck
 }
 
 // fill appends records to an empty symbol until it is full or nothing is left.
 func (o *outbox) fill(b []byte) []byte {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	for n := len(o.ready); n > 0 && symbolSize-len(b) > maxRecordHead; n-- {
-		s := o.ready[0]
-		o.ready = o.ready[1:]
+	// Visit each ready stream at most once per symbol.
+	for last := o.tail; o.head != nil && symbolSize-len(b) > maxRecordHead; {
+		s := o.head
+		o.head, s.nextReady, s.queued = s.nextReady, nil, false
+		if o.head == nil {
+			o.tail = nil
+		}
 		if s.may() {
 			b = s.put(b)
 		}
-		if s.queued = s.may(); s.queued {
-			o.ready = append(o.ready, s)
+		if s.may() {
+			o.enqueue(s)
+		}
+		if s == last {
+			break
 		}
 	}
 	o.stuck = len(b) == 0
@@ -242,7 +308,12 @@ func (o *outbox) credit(id, limit uint64) {
 func (o *outbox) fail(err error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.err, o.ready = err, nil
+	o.err = err
+	for o.head != nil {
+		s := o.head
+		o.head, s.nextReady, s.queued = s.nextReady, nil, false
+	}
+	o.tail = nil
 	for _, s := range o.streams {
 		s.finish(err)
 	}

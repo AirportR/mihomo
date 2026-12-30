@@ -7,6 +7,7 @@ import (
 	"math"
 	"math/bits"
 	mrand "math/rand/v2"
+	"sync"
 	"time"
 )
 
@@ -40,9 +41,36 @@ type txSymbol struct {
 
 type txBlock struct {
 	sym     [blockSize]txSymbol
+	pages   [blockSize / pageSymbols]*txPage
 	serial  uint32 // that of the last packet that may bring any of it
 	queued  uint64 // symbols that wait to be sent again
 	repairs int
+}
+
+// Keep symbols alive for retransmission until the receiver confirms the entire block.
+const pageSymbols = 8
+
+type txPage [pageSymbols][symbolSize]byte
+
+var txPages = sync.Pool{New: func() any { return new(txPage) }}
+var txBlocks = sync.Pool{New: func() any { return new(txBlock) }}
+
+func (b *txBlock) buffer(i int) []byte {
+	p := &b.pages[i/pageSymbols]
+	if *p == nil {
+		*p = txPages.Get().(*txPage)
+	}
+	return (*p)[i%pageSymbols][:0]
+}
+
+func (b *txBlock) release() {
+	for _, p := range b.pages {
+		if p != nil {
+			txPages.Put(p)
+		}
+	}
+	*b = txBlock{}
+	txBlocks.Put(b)
 }
 
 // txItem waits to be sent ahead of new data: symbol id once more, or a check over the span
@@ -234,7 +262,13 @@ func (t *tx) stepNew(most int) error {
 		if sent > 0 && t.paceWait() > 0 {
 			return nil
 		}
-		data := t.box.fill(make([]byte, 0, symbolSize))
+		id := t.next
+		b := t.blocks[id/blockSize]
+		if b == nil {
+			b = txBlocks.Get().(*txBlock)
+			t.blocks[id/blockSize] = b
+		}
+		data := t.box.fill(b.buffer(id % blockSize))
 		if len(data) == 0 {
 			return nil
 		}
@@ -247,12 +281,6 @@ func (t *tx) stepNew(most int) error {
 			t.started = true
 			least, _, _ := t.path.RTT()
 			t.rate.start(now, least)
-		}
-		id := t.next
-		b := t.blocks[id/blockSize]
-		if b == nil {
-			b = new(txBlock)
-			t.blocks[id/blockSize] = b
 		}
 		b.sym[id%blockSize].data = data
 		t.next++
@@ -340,6 +368,7 @@ func (t *tx) take(msg []byte) error {
 	now := time.Now()
 	t.heard = now
 	for g := t.base / blockSize; g < r.base/blockSize; g++ {
+		t.blocks[g].release()
 		delete(t.blocks, g)
 	}
 	t.base = r.base
@@ -351,11 +380,13 @@ func (t *tx) take(msg []byte) error {
 	t.state = r
 	t.follow(r.loss, r.run)
 
-	missing := make(map[int]uint64, len(r.holes))
-	for _, h := range r.holes {
-		missing[h.block] = h.mask
+	if len(t.urgent) > 0 {
+		missing := make(map[int]uint64, len(r.holes))
+		for _, h := range r.holes {
+			missing[h.block] = h.mask
+		}
+		t.prune(missing)
 	}
-	t.prune(missing)
 	least, _, _ := t.path.RTT()
 	if r.quiet > max(400*time.Millisecond, least*3/4) {
 		t.floor = t.next // checks over what an outage took would help nobody
