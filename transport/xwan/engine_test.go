@@ -8,6 +8,7 @@ import (
 	"math/bits"
 	mrand "math/rand"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 )
@@ -235,7 +236,12 @@ func TestLateFill(t *testing.T) {
 func TestFallingBehind(t *testing.T) {
 	bubble(t, func(t *testing.T) {
 		var reported report
-		path := &wire{rng: mrand.New(mrand.NewSource(1)), to: func(b []byte) { reported, _ = parseReport(b, 1<<20, 1<<20) }}
+		var reportMu sync.Mutex
+		path := &wire{rng: mrand.New(mrand.NewSource(1)), to: func(b []byte) {
+			reportMu.Lock()
+			reported, _ = parseReport(b, 1<<20, 1<<20)
+			reportMu.Unlock()
+		}}
 		got := make(map[string]bool)
 		r := newRx(path, func(b []byte) error { got[string(b)] = true; return nil })
 		data, serial := noise(256*symbolSize, 3), uint32(0)
@@ -272,6 +278,8 @@ func TestFallingBehind(t *testing.T) {
 			}
 		}
 		holes := func() (n int) {
+			reportMu.Lock()
+			defer reportMu.Unlock()
 			for _, h := range reported.holes {
 				n += bits.OnesCount64(h.mask)
 			}
