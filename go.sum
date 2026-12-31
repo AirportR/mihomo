@@ -1,3 +1,5 @@
+github.com/AirportR/quic-go v0.0.0-20261231080408-d83b84c2f478 h1:HtsoLfI0uT4U2z/9U+kxUvga9GlupqtgWKcVJpSL4OY=
+github.com/AirportR/quic-go v0.0.0-20261231080408-d83b84c2f478/go.mod h1:KTmibo7vZo0gCxdFWrPEQ/u/RGt92mJkrXDE2Qg2/AU=
 github.com/RyuaNerin/go-krypto v1.3.0 h1:smavTzSMAx8iuVlGb4pEwl9MD2qicqMzuXR2QWp2/Pg=
 github.com/RyuaNerin/go-krypto v1.3.0/go.mod h1:9R9TU936laAIqAmjcHo/LsaXYOZlymudOAxjaBf62UM=
 github.com/RyuaNerin/testingutil v0.1.0 h1:IYT6JL57RV3U2ml3dLHZsVtPOP6yNK7WUVdzzlpNrss=
