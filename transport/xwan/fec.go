@@ -36,18 +36,26 @@ func slidingCoeff(serial uint32, distance int, sparse bool) byte {
 // slidingHistEntry is one symbol that arrived or was solved, or one known to be missing:
 // then data is nil and col is its column.
 type slidingHistEntry struct {
-	id   int
-	col  int
-	data []byte
+	id     int
+	col    int
+	data   *[symbolSize]byte
+	packet *[maxDatagram]byte // only for storage owned by the decoder
 }
 
 // slidingRow is one equation over missing symbols: the sum of coef[i] times the symbol of
 // column lo+i is data. The last coefficient belongs to the newest symbol, the pivot. It is
 // 1, and no other row has that symbol.
 type slidingRow struct {
-	lo   int
-	coef []byte
-	data []byte
+	lo     int
+	coef   []byte
+	data   []byte
+	packet *[maxDatagram]byte // privately owned until solved or discarded
+}
+
+func (p *slidingRow) discard() {
+	if p != nil && p.packet != nil {
+		receivePackets.Put(p.packet)
+	}
 }
 
 type slidingCol struct {
@@ -68,10 +76,11 @@ type gfTerm struct {
 // and rows are dense over these columns. Coefficients are worked out before any payload is
 // touched, so an equation that brings nothing new costs next to nothing.
 type slidingDecoder struct {
-	history [maxWindow + slidingMaxSpan]slidingHistEntry
-	cols    [maxWindow]slidingCol // by column, modulo its length
-	next    int                   // the next column to give out
-	end     int                   // symbols before this have arrived or have a column
+	history []slidingHistEntry
+	recycle bool // only when the inbox copies delivered bytes
+	cols    [maxWindow / columnPage]*[columnPage]slidingCol
+	next    int // the next column to give out
+	end     int // symbols before this have arrived or have a column
 	rows    int
 	kept    int // symbols before this are no longer kept
 	gf      gfKernel
@@ -79,9 +88,25 @@ type slidingDecoder struct {
 	terms   []gfTerm // scratch: what to add up for its payload
 }
 
+// The history doubles up to the final non-power-of-two window cap.
+func (d *slidingDecoder) slot(id int) int {
+	n := len(d.history)
+	if n == maxWindow+slidingMaxSpan {
+		return id % (maxWindow + slidingMaxSpan)
+	}
+	return id & (n - 1)
+}
+
 func (d *slidingDecoder) clearBefore(id int) {
+	if len(d.history) == 0 {
+		d.kept = max(d.kept, id)
+		return
+	}
 	for ; d.kept < id; d.kept++ {
-		if h := &d.history[d.kept%len(d.history)]; h.id == d.kept {
+		if h := &d.history[d.slot(d.kept)]; h.id == d.kept {
+			if h.packet != nil {
+				receivePackets.Put(h.packet)
+			}
 			*h = slidingHistEntry{}
 		}
 	}
@@ -89,22 +114,59 @@ func (d *slidingDecoder) clearBefore(id int) {
 
 // forget drops all equations. What is missing stays so.
 func (d *slidingDecoder) forget() {
-	for i := range d.cols {
-		d.cols[i].row = nil
+	for _, page := range d.cols {
+		if page != nil {
+			for i := range page {
+				page[i].row.discard()
+				page[i].row = nil
+			}
+		}
 	}
 	d.rows = 0
 }
 
-func (d *slidingDecoder) col(i int) *slidingCol { return &d.cols[i%len(d.cols)] }
+const columnPage = 256
+
+func (d *slidingDecoder) col(i int) *slidingCol {
+	i %= maxWindow
+	page := &d.cols[i/columnPage]
+	if *page == nil {
+		*page = new([columnPage]slidingCol)
+	}
+	return &(*page)[i%columnPage]
+}
+
+// A clean path keeps only the recent repair span. Accommodate gaps without
+// shrinking the protocol window. Re-index live entries by absolute symbol ID:
+// after wrapping, a slot can have a different index in a larger ring.
+func (d *slidingDecoder) reserve(end int) {
+	need := end - d.kept
+	if need <= len(d.history) {
+		return
+	}
+	size := max(1024, len(d.history)*2)
+	for size < need {
+		size *= 2
+	}
+	buf := make([]slidingHistEntry, min(size, maxWindow+slidingMaxSpan))
+	for i := range d.history {
+		entry := d.history[i]
+		if entry.id >= d.kept && entry.id%len(d.history) == i {
+			buf[entry.id%len(buf)] = entry
+		}
+	}
+	d.history = buf
+}
 
 func (d *slidingDecoder) original(id int, b []byte, deliver func(int, []byte)) {
-	h := &d.history[id%len(d.history)]
+	d.reserve(id + 1)
+	h := &d.history[d.slot(id)]
 	if h.id == id && h.data != nil {
 		return
 	}
 	missing := h.id == id && id < d.end
 	col := h.col
-	*h = slidingHistEntry{id: id, data: b}
+	*h = slidingHistEntry{id: id, data: (*[symbolSize]byte)(b)}
 	deliver(id, b)
 	if !missing {
 		return // no check has covered it yet
@@ -115,6 +177,15 @@ func (d *slidingDecoder) original(id int, b []byte, deliver func(int, []byte)) {
 		d.rows--
 		d.terms = append(d.terms[:0], gfTerm{b, 1})
 		d.insert(r.lo, r.coef[:len(r.coef)-1], r.data, deliver)
+		r.discard()
+		return
+	}
+	d.substitute(col, b, deliver)
+}
+
+// substitute removes a known symbol from every row that depends on it.
+func (d *slidingDecoder) substitute(col int, b []byte, deliver func(int, []byte)) {
+	if d.rows == 0 {
 		return
 	}
 	for i := col + 1; i < d.next; i++ {
@@ -138,12 +209,12 @@ func (d *slidingDecoder) settle(i int, p *slidingRow, deliver func(int, []byte))
 		c := d.col(i)
 		c.row = nil
 		d.rows--
-		d.solved(c.id, p.data, deliver)
+		d.solved(c.id, p.data, p.packet, deliver)
 	}
 }
 
-func (d *slidingDecoder) solved(id int, b []byte, deliver func(int, []byte)) {
-	d.history[id%len(d.history)] = slidingHistEntry{id: id, data: b}
+func (d *slidingDecoder) solved(id int, b []byte, packet *[maxDatagram]byte, deliver func(int, []byte)) {
+	d.history[d.slot(id)] = slidingHistEntry{id: id, data: (*[symbolSize]byte)(b), packet: packet}
 	deliver(id, b)
 }
 
@@ -152,8 +223,9 @@ func (d *slidingDecoder) check(serial uint32, end, span int, sparse bool, floor 
 	if end <= floor || span <= 0 || span > slidingMaxSpan || start < 0 {
 		return
 	}
+	d.reserve(end)
 	for id := max(d.end, floor); id < end; id++ {
-		if h := &d.history[id%len(d.history)]; h.id != id || h.data == nil {
+		if h := &d.history[d.slot(id)]; h.id != id || h.data == nil {
 			*h = slidingHistEntry{id: id, col: d.next}
 			*d.col(d.next) = slidingCol{id: id}
 			d.next++
@@ -168,7 +240,7 @@ func (d *slidingDecoder) check(serial uint32, end, span int, sparse bool, floor 
 		if c == 0 {
 			continue
 		}
-		h := &d.history[id%len(d.history)]
+		h := &d.history[d.slot(id)]
 		switch {
 		case h.id != id:
 			return // no longer kept
@@ -179,7 +251,7 @@ func (d *slidingDecoder) check(serial uint32, end, span int, sparse bool, floor 
 			lo = d.extend(lo, h.col, hi)
 			d.coef[len(d.coef)-1-hi+lo] = c
 		default:
-			d.terms = append(d.terms, gfTerm{h.data, c})
+			d.terms = append(d.terms, gfTerm{h.data[:], c})
 		}
 	}
 	if hi < 0 {
@@ -231,12 +303,30 @@ func (d *slidingDecoder) insert(lo int, coef, data []byte, deliver func(int, []b
 		coef = coef[1:]
 	}
 	f := gfInv[coef[len(coef)-1]]
-	e := &slidingRow{lo: lo, coef: make([]byte, len(coef)), data: make([]byte, len(data))}
-	d.gf.addCoef(e.coef, coef, f)
-	d.gf.addScaled(e.data, data, f)
-	for _, t := range d.terms {
-		d.gf.addScaled(e.data, t.src, gfMul[f][t.c])
+	// An equation owns its normalized payload, independently of the check
+	// that carried it. A solved row transfers ownership to the history.
+	var payload []byte
+	var packet *[maxDatagram]byte
+	if d.recycle && len(data) == symbolSize {
+		packet = receivePackets.Get().(*[maxDatagram]byte)
+		payload = packet[engineHeader:]
+		clear(payload)
+	} else {
+		payload = make([]byte, len(data))
 	}
+	d.gf.addScaled(payload, data, f)
+	for _, t := range d.terms {
+		d.gf.addScaled(payload, t.src, gfMul[f][t.c])
+	}
+	// A single unknown is solved immediately. Its normalized coefficient
+	// is one, so eliminate it exactly as if it had arrived as an original.
+	if len(coef) == 1 {
+		d.substitute(lo, payload, deliver)
+		d.solved(d.col(lo).id, payload, packet, deliver)
+		return
+	}
+	e := &slidingRow{lo: lo, coef: make([]byte, len(coef)), data: payload, packet: packet}
+	d.gf.addCoef(e.coef, coef, f)
 	pivot := lo + len(coef) - 1
 	for i := pivot + 1; i < d.next; i++ {
 		p := d.col(i).row
@@ -252,10 +342,6 @@ func (d *slidingDecoder) insert(lo int, coef, data []byte, deliver func(int, []b
 		d.gf.addScaled(p.data, e.data, c)
 		d.settle(i, p, deliver)
 	}
-	if len(e.coef) == 1 {
-		d.solved(d.col(pivot).id, e.data, deliver)
-		return
-	}
 	d.col(pivot).row = e
 	d.rows++
 	if d.rows > slidingMaxRank {
@@ -263,6 +349,7 @@ func (d *slidingDecoder) insert(lo int, coef, data []byte, deliver func(int, []b
 		// would lose its repairs as fast as they arrive.
 		for i := d.next - 1; ; i-- {
 			if c := d.col(i); c.row != nil {
+				c.row.discard()
 				c.row = nil
 				d.rows--
 				return
@@ -280,7 +367,7 @@ func (d *slidingDecoder) need(blockID int, mask uint64) uint64 {
 	baseID := blockID * blockSize
 	for m := mask; m != 0; m &= m - 1 {
 		i := bits.TrailingZeros64(m)
-		h := &d.history[(baseID+i)%len(d.history)]
+		h := &d.history[d.slot(baseID+i)]
 		if h.id == baseID+i && h.data == nil && baseID+i < d.end && d.col(h.col).row != nil {
 			mask &^= 1 << i
 		}

@@ -15,6 +15,7 @@ type rx struct {
 	path    Path
 	deliver func([]byte) error // takes a symbol; must not change or block on it
 
+	recycle    bool // only for owned QUIC buffers delivered to the copying inbox
 	dec        *slidingDecoder
 	got        [maxWindow / blockSize]uint64 // which symbols have arrived, by block
 	base, high int
@@ -26,6 +27,7 @@ type rx struct {
 	told     int    // and base
 	last     time.Time
 	buf      []byte
+	holes    []hole // scratch for the next report, used only by the receive loop
 }
 
 // tooLate is how long a packet has waited to be decoded when decoding cannot keep up.
@@ -85,6 +87,17 @@ func (r *rx) take(b []byte, now time.Time) error {
 	if len(b) < engineHeader {
 		return errFrame
 	}
+	// Checks, duplicates and rejected packets are not kept by the decoder.
+	// UDP data goes directly to udpMux and never enters this path.
+	var owned *[maxDatagram]byte
+	if r.recycle && len(b) == maxDatagram {
+		owned = (*[maxDatagram]byte)(b)
+		defer func() {
+			if owned != nil {
+				receivePackets.Put(owned)
+			}
+		}()
+	}
 	switch b[0] & kindMask {
 	case kindOriginal:
 		serial := r.wide(be.Uint32(b) & serialMask)
@@ -98,6 +111,10 @@ func (r *rx) take(b []byte, now time.Time) error {
 		}
 		if !r.has(id) {
 			r.dec.original(id, padded(b[engineHeader:]), r.symbol)
+			if owned != nil {
+				r.dec.history[r.dec.slot(id)].packet = owned
+				owned = nil
+			}
 		}
 	case kindCheck:
 		low, end, span, sparse := checkHeader(b, r.base)
@@ -144,7 +161,7 @@ func padded(b []byte) []byte {
 
 func (r *rx) report(now time.Time) error {
 	rep := report{base: r.base, high: r.high, echo: r.track.latest, arrival: r.track.stamp, total: r.track.arrived,
-		quiet: now.Sub(r.track.last), loss: r.track.loss, run: r.track.run, reorder: r.track.seenReorder}
+		quiet: now.Sub(r.track.last), loss: r.track.loss, run: r.track.run, reorder: r.track.seenReorder, holes: r.holes[:0]}
 	for g := r.base / blockSize; g*blockSize < r.high && len(rep.holes) < maxHoles; g++ {
 		mask := ^r.got[g%len(r.got)]
 		if g == r.base/blockSize {
@@ -162,6 +179,7 @@ func (r *rx) report(now time.Time) error {
 		pad += minPad
 	}
 	r.buf = rep.encode(r.buf, pad)
+	r.holes = rep.holes
 	r.last, r.reported, r.told = now, r.track.latest, r.base
 	return r.path.SendDatagram(r.buf)
 }
@@ -197,10 +215,11 @@ func (r *rx) interval(now time.Time) time.Duration {
 func (r *rx) run(ctx context.Context, input <-chan arrival) error {
 	tick := time.NewTicker(4 * time.Millisecond)
 	defer tick.Stop()
+	done := ctx.Done()
 	ticking := true
 	for {
 		select {
-		case <-ctx.Done():
+		case <-done:
 			return ctx.Err()
 		case <-tick.C:
 			now := time.Now()
@@ -217,9 +236,10 @@ func (r *rx) run(ctx context.Context, input <-chan arrival) error {
 				}
 			}
 		case in := <-input:
-			r.hurry(time.Since(in.at) >= tooLate)
+			at := r.track.start.Add(in.since)
+			r.hurry(time.Since(at) >= tooLate)
 			before, known := r.track.last, r.track.loss >= 0
-			if err := r.take(in.data, in.at); err != nil {
+			if err := r.take(in.data, at); err != nil {
 				return err
 			}
 			if !ticking {
@@ -229,9 +249,9 @@ func (r *rx) run(ctx context.Context, input <-chan arrival) error {
 			// The first packet after a pause is reported at once, and so is the first loss rate:
 			// at a high rate a queue has built up before the next report, and would pass for
 			// the path's own delay.
-			if (before.IsZero() || in.at.Sub(before) >= 400*time.Millisecond || !known && r.track.loss >= 0) &&
-				in.at.Sub(r.last) >= 6*time.Millisecond {
-				if err := r.report(in.at); err != nil {
+			if (before.IsZero() || at.Sub(before) >= 400*time.Millisecond || !known && r.track.loss >= 0) &&
+				at.Sub(r.last) >= 6*time.Millisecond {
+				if err := r.report(at); err != nil {
 					return err
 				}
 			}

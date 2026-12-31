@@ -181,6 +181,10 @@ func (h *serverSession) start(rate int64, window, first uint64, who memoryKey) {
 		rate = h.Rate
 	}
 	pilot, pace := steer(h.conn, rate)
+	// A downstream application can use a QUIC library without this extension.
+	if q, ok := any(h.conn).(interface{ EnableDatagramBatching() }); ok {
+		q.EnableDatagramBatching()
+	}
 	h.box = newOutbox(window, first)
 	stats := h.Stats
 	if stats == nil {
@@ -579,9 +583,24 @@ func (c *Client) sendCredits() {
 
 func (c *Client) receive() {
 	ctx := c.conn.Context()
+	// Downstream modules can use the original QUIC library.
+	q, recycle := any(c.conn).(interface{ SetDatagramAllocator(func(int) []byte) })
+	if recycle {
+		q.SetDatagramAllocator(allocateDatagram)
+	}
 	input := make(chan arrival, 4096)
+	done := ctx.Done()
+	r := newRx(quicPath{c.conn}, c.box.symbol)
+	epoch := r.track.start
 	go func() {
-		err := newRx(quicPath{c.conn}, c.box.symbol).run(ctx, input)
+		r.recycle, r.dec.recycle = recycle, recycle
+		err := r.run(ctx, input)
+		if recycle {
+			r.dec.clearBefore(r.high)
+			if r.dec.rows != 0 {
+				r.dec.forget()
+			}
+		}
 		c.conn.CloseWithError(closeProtocol, "")
 		if cause := context.Cause(ctx); cause != nil {
 			err = cause
@@ -608,9 +627,19 @@ func (c *Client) receive() {
 		if len(b) > 0 && b[0]&kindMask == kindUDP {
 			c.udp.take(b)
 		} else {
-			select {
-			case input <- arrival{b, time.Now()}:
-			case <-ctx.Done():
+			in := arrival{b, time.Since(epoch)}
+			// A single producer can send directly when the queue has room.
+			if len(input) < cap(input) {
+				select {
+				case <-done:
+				default:
+					input <- in
+				}
+			} else {
+				select {
+				case input <- in:
+				case <-done:
+				}
 			}
 		}
 		sock.took()
@@ -618,8 +647,8 @@ func (c *Client) receive() {
 }
 
 type arrival struct {
-	data []byte
-	at   time.Time
+	data  []byte
+	since time.Duration // relative to the receiver start, no wall clock per queue slot
 }
 
 // Context ends with the connection.
@@ -703,7 +732,8 @@ func (c *ClientConn) Answer() error {
 	n, _ := io.ReadFull(s, b[:])
 	err := fmt.Errorf("xwan: the server could not connect: %q", b[:n])
 	s.box.mu.Lock()
-	s.ready, s.ended, s.err = nil, false, err
+	s.ready.reset()
+	s.ended, s.err = false, err
 	s.box.mu.Unlock()
 	return err
 }

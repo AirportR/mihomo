@@ -7,7 +7,6 @@ import (
 	"math"
 	"math/bits"
 	mrand "math/rand/v2"
-	"sync"
 	"time"
 )
 
@@ -41,36 +40,9 @@ type txSymbol struct {
 
 type txBlock struct {
 	sym     [blockSize]txSymbol
-	pages   [blockSize / pageSymbols]*txPage
 	serial  uint32 // that of the last packet that may bring any of it
 	queued  uint64 // symbols that wait to be sent again
 	repairs int
-}
-
-// Keep symbols alive for retransmission until the receiver confirms the entire block.
-const pageSymbols = 8
-
-type txPage [pageSymbols][symbolSize]byte
-
-var txPages = sync.Pool{New: func() any { return new(txPage) }}
-var txBlocks = sync.Pool{New: func() any { return new(txBlock) }}
-
-func (b *txBlock) buffer(i int) []byte {
-	p := &b.pages[i/pageSymbols]
-	if *p == nil {
-		*p = txPages.Get().(*txPage)
-	}
-	return (*p)[i%pageSymbols][:0]
-}
-
-func (b *txBlock) release() {
-	for _, p := range b.pages {
-		if p != nil {
-			txPages.Put(p)
-		}
-	}
-	*b = txBlock{}
-	txBlocks.Put(b)
 }
 
 // txItem waits to be sent ahead of new data: symbol id once more, or a check over the span
@@ -126,7 +98,7 @@ func (t *tx) packet(size int) {
 	if !t.idleSince.IsZero() {
 		idle += now.Sub(t.idleSince)
 	}
-	t.rate.clock.mark(t.serial, size, idle)
+	t.rate.clock.mark(t.serial, size, idle, now)
 	t.sent, t.small = now, size < smallPacket
 	t.stats.Packets.Add(1)
 	t.pace(now, size+52+int(t.box.other.Swap(0)))
@@ -258,21 +230,22 @@ func (t *tx) stepUrgent(most int) error {
 
 // stepNew sends new symbols, and after each the checks that fall due.
 func (t *tx) stepNew(most int) error {
+	// Reports are processed by this same goroutine between bursts.
+	var rate, span int
 	for sent := 0; sent < most && t.next-t.base < t.window; {
 		if sent > 0 && t.paceWait() > 0 {
 			return nil
 		}
-		id := t.next
-		b := t.blocks[id/blockSize]
-		if b == nil {
-			b = txBlocks.Get().(*txBlock)
-			t.blocks[id/blockSize] = b
-		}
-		data := t.box.fill(b.buffer(id % blockSize))
+		buf := sendSymbols.Get().(*[symbolSize]byte)
+		data := t.box.fill(buf[:0])
 		if len(data) == 0 {
+			sendSymbols.Put(buf)
 			return nil
 		}
-		now := time.Now()
+		var now time.Time
+		if t.next == t.base || !t.started {
+			now = time.Now()
+		}
 		if t.next == t.base {
 			t.resumed = now
 		}
@@ -282,13 +255,21 @@ func (t *tx) stepNew(most int) error {
 			least, _, _ := t.path.RTT()
 			t.rate.start(now, least)
 		}
+		id := t.next
+		b := t.blocks[id/blockSize]
+		if b == nil {
+			b = sendBlocks.Get().(*txBlock)
+			t.blocks[id/blockSize] = b
+		}
 		b.sym[id%blockSize].data = data
 		t.next++
 		if err := t.sendSymbol(id); err != nil {
 			return err
 		}
+		if sent == 0 {
+			rate, span = t.budget()
+		}
 		sent++
-		rate, span := t.budget()
 		// Many checks over long spans are most of the work at a high rate. There a loss does
 		// not wait long for a check that takes it in.
 		sparse := rate >= 100 && t.rate.current() >= sparseFrom
@@ -358,7 +339,9 @@ func (t *tx) flush() {
 
 // take handles a report.
 func (t *tx) take(msg []byte) error {
-	r, err := parseReport(msg, t.next, t.serial)
+	// The previous holes have already been applied to the repair queue.
+	t.state.holes = t.state.holes[:0]
+	r, err := parseReportInto(msg, t.next, t.serial, t.state.holes)
 	if err != nil {
 		return err
 	}
@@ -380,12 +363,8 @@ func (t *tx) take(msg []byte) error {
 	t.state = r
 	t.follow(r.loss, r.run)
 
-	if len(t.urgent) > 0 {
-		missing := make(map[int]uint64, len(r.holes))
-		for _, h := range r.holes {
-			missing[h.block] = h.mask
-		}
-		t.prune(missing)
+	if len(t.urgent) != 0 {
+		t.prune()
 	}
 	least, _, _ := t.path.RTT()
 	if r.quiet > max(400*time.Millisecond, least*3/4) {
@@ -460,8 +439,27 @@ func (t *tx) repair(g int, b *txBlock, lost uint64) {
 	}
 }
 
+// Report holes are strictly ordered and bounded by maxHoles. A binary
+// search avoids a temporary map for every report with pending repairs.
+func (r *report) missing(block int) uint64 {
+	lo, hi := 0, len(r.holes)
+	for lo < hi {
+		mid := (lo + hi) / 2
+		h := r.holes[mid]
+		switch {
+		case h.block < block:
+			lo = mid + 1
+		case h.block > block:
+			hi = mid
+		default:
+			return h.mask
+		}
+	}
+	return 0
+}
+
 // prune drops what is no longer needed from the queue.
-func (t *tx) prune(missing map[int]uint64) {
+func (t *tx) prune() {
 	kept := t.urgent[:0]
 	for _, it := range t.urgent {
 		switch {
@@ -470,12 +468,12 @@ func (t *tx) prune(missing map[int]uint64) {
 				continue
 			}
 		case it.span > 0:
-			if g := (it.id - 1) / blockSize; it.id <= t.base || missing[g]&it.mask == 0 {
+			if g := (it.id - 1) / blockSize; it.id <= t.base || t.state.missing(g)&it.mask == 0 {
 				continue
 			}
 		case it.id < t.base:
 			continue
-		case it.id < t.state.high && missing[it.id/blockSize]>>(it.id%blockSize)&1 == 0:
+		case it.id < t.state.high && t.state.missing(it.id/blockSize)>>(it.id%blockSize)&1 == 0:
 			t.blocks[it.id/blockSize].queued &^= 1 << (it.id % blockSize)
 			continue
 		}
@@ -526,6 +524,11 @@ func (t *tx) silence(now time.Time) time.Duration {
 
 func (t *tx) run(ctx context.Context, reports <-chan []byte) error {
 	t.blocks, t.state.loss, t.idleSince = make(map[int]*txBlock), -1, time.Now()
+	defer func() {
+		for _, b := range t.blocks {
+			b.release()
+		}
+	}()
 	if t.known.rate > 0 {
 		t.state.loss, t.state.run, t.rate.known = t.known.loss, t.known.run, t.known.rate
 	}
