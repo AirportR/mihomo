@@ -124,6 +124,9 @@ func (s *Server) serveUDP(ctx context.Context, l *lane, user string) error {
 	var peer *net.UDPAddr
 	resolved := make(map[string]cachedUDPAddr)
 	resolve := func(host string, port uint16) *net.UDPAddr {
+		if s.cfg.AllowUDP != nil && !s.cfg.AllowUDP(host, port) {
+			return nil
+		}
 		key := joinHostPort(host, port)
 		now := time.Now()
 		if entry, ok := resolved[key]; ok && now.Before(entry.expires) {

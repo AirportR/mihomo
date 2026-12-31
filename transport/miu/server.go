@@ -142,6 +142,7 @@ type ServerConfig struct {
 	DisableRaw   bool
 	Dial         func(ctx context.Context, network, address string) (net.Conn, error)
 	ListenPacket func(ctx context.Context) (net.PacketConn, error)
+	AllowUDP     func(host string, port uint16) bool // Optional check before lookup, including cache hits.
 	OnAccess     func(Access)
 	OnClose      func(Access, Traffic)
 	Logf         func(format string, args ...any)

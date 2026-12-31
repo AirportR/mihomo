@@ -13,6 +13,68 @@ import (
 	"time"
 )
 
+type recordedUDP struct {
+	net.PacketConn
+	writes []string
+}
+
+func (p *recordedUDP) WriteTo(b []byte, _ net.Addr) (int, error) {
+	p.writes = append(p.writes, string(b))
+	return len(b), nil
+}
+
+func TestAllowUDP(t *testing.T) {
+	for _, connected := range []byte{0, 1} {
+		a, b := newMemPipe()
+		defer a.Close()
+		defer b.Close()
+		pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pc.Close()
+		rec := &recordedUDP{PacketConn: pc}
+		calls := 0
+		s := Server{cfg: ServerConfig{
+			StreamTimeout: 3 * time.Second,
+			ListenPacket:  func(context.Context) (net.PacketConn, error) { return rec, nil },
+			AllowUDP: func(host string, port uint16) bool {
+				if host != "127.0.0.1" || port != 53 {
+					t.Fatalf("unexpected UDP target %s:%d", host, port)
+				}
+				calls++
+				return connected == 0 && calls != 2
+			},
+		}}
+		req, err := socksAddr.append([]byte{connected}, "127.0.0.1", 53)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if connected == 0 {
+			for _, data := range []string{"first", "denied", "last"} {
+				req, err = appendUoTPacket(req, "127.0.0.1", 53, []byte(data))
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+		} else {
+			req = append(req, 0, 1, 'x')
+		}
+		if _, err := b.Write(appendFrame(appendFrame(nil, frData, req), frEnd, nil)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.serveUDP(context.Background(), newLane(a, true, RawOff), "test"); err != nil {
+			t.Fatal(err)
+		}
+		if connected == 0 && (calls != 3 || len(rec.writes) != 2 || rec.writes[0] != "first" || rec.writes[1] != "last") {
+			t.Fatalf("per-packet check: calls=%d writes=%v", calls, rec.writes)
+		}
+		if connected == 1 && (calls != 1 || len(rec.writes) != 0) {
+			t.Fatalf("connected check: calls=%d writes=%v", calls, rec.writes)
+		}
+	}
+}
+
 func TestUDPTimeoutWhileOpening(t *testing.T) {
 	a, b := net.Pipe()
 	defer a.Close()
