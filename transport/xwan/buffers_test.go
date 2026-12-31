@@ -52,7 +52,7 @@ func TestChunkRotationAndCredit(t *testing.T) {
 		}
 	}
 	for i, s := range streams {
-		if !bytes.Equal(want[i], got[i]) || s.firstChunk != nil || s.lastChunk != nil || s.nextReady != nil {
+		if !bytes.Equal(want[i], got[i]) || s.chunks.first != nil || s.chunks.last != nil || s.next != nil {
 			t.Fatalf("stream %d changed data or retained buffers", i)
 		}
 	}
@@ -74,7 +74,7 @@ func TestDiscardQueuedChunks(t *testing.T) {
 		t.Fatal("queued reset did not drain")
 	}
 	for _, s := range []*outStream{a, b} {
-		if s.firstChunk != nil || s.lastChunk != nil || s.size != 0 || s.nextReady != nil {
+		if s.chunks.first != nil || s.chunks.last != nil || s.size != 0 || s.next != nil {
 			t.Fatal("stream retained discarded data")
 		}
 	}
